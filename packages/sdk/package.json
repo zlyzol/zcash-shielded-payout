@@ -1,0 +1,42 @@
+{
+  "name": "zcash-shielded-payout",
+  "version": "0.1.0",
+  "description": "ZIP-316/326 shielded ZEC payout validation, deterministic transparent-receiver stripping, and data-driven ProviderShieldedPolicy for NEAR Intents & MAYA Protocol.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test ./test/sdk.test.mjs",
+    "prepublishOnly": "npm run build && npm test",
+    "verify:providers": "node ../../scripts/verify-providers.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  },
+  "keywords": [
+    "zcash",
+    "zec",
+    "zip-316",
+    "zip-326",
+    "unified-address",
+    "shielded",
+    "orchard",
+    "maya-protocol",
+    "near-intents",
+    "shapeshift"
+  ]
+}

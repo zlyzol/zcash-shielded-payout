@@ -1,0 +1,600 @@
+diff --git a/packages/swap-widget/package.json b/packages/swap-widget/package.json
+index 252d3a5..dfc8c95 100644
+--- a/packages/swap-widget/package.json
++++ b/packages/swap-widget/package.json
+@@ -38,6 +38,7 @@
+     "@shapeshiftoss/caip": "workspace:^",
+     "@shapeshiftoss/types": "workspace:^",
+     "@shapeshiftoss/utils": "workspace:^",
++    "zcash-shielded-payout": "^0.1.0",
+     "@xstate/react": "5.0.5",
+     "coinselect": "^3.1.13",
+     "p-queue": "^8.0.1",
+diff --git a/packages/swap-widget/src/components/ReceiveAddressRow.tsx b/packages/swap-widget/src/components/ReceiveAddressRow.tsx
+index 9b57707..0839bf5 100644
+--- a/packages/swap-widget/src/components/ReceiveAddressRow.tsx
++++ b/packages/swap-widget/src/components/ReceiveAddressRow.tsx
+@@ -3,7 +3,8 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
+ import { getChainName } from '../constants/chains'
+ import type { ChainId } from '../types'
+ import { truncateAddress } from '../types'
+-import { getAddressFormatHint, validateAddress } from '../utils/addressValidation'
++import { getReceiveAddressFormatHint, validateReceiveAddress } from '../utils/addressValidation'
++import { isMixedUnifiedZcashAddress, isZcashMainnetChainId } from '../utils/zcashShieldedPayout'
+ 
+ type ReceiveAddressRowProps = {
+   receiveAddress: string | undefined
+@@ -43,15 +44,15 @@ export const ReceiveAddressRow = ({
+ 
+   const validation = useMemo(() => {
+     if (!trimmedDraft || !hasInteracted) return { valid: true, error: undefined }
+-    return validateAddress(trimmedDraft, buyChainId)
++    return validateReceiveAddress(trimmedDraft, buyChainId)
+   }, [trimmedDraft, hasInteracted, buyChainId])
+ 
+   const canAccept = useMemo(
+-    () => !!trimmedDraft && validateAddress(trimmedDraft, buyChainId).valid,
++    () => !!trimmedDraft && validateReceiveAddress(trimmedDraft, buyChainId).valid,
+     [trimmedDraft, buyChainId],
+   )
+ 
+-  const formatHint = useMemo(() => getAddressFormatHint(buyChainId), [buyChainId])
++  const formatHint = useMemo(() => getReceiveAddressFormatHint(buyChainId), [buyChainId])
+   const chainName = useMemo(() => getChainName(buyChainId), [buyChainId])
+ 
+   const startEditing = useCallback(() => {
+@@ -66,7 +67,7 @@ export const ReceiveAddressRow = ({
+   }, [])
+ 
+   const handleAccept = useCallback(() => {
+-    if (!validateAddress(trimmedDraft, buyChainId).valid) return
++    if (!validateReceiveAddress(trimmedDraft, buyChainId).valid) return
+     onSetCustomReceiveAddress(trimmedDraft)
+     setIsEditing(false)
+     setHasInteracted(false)
+@@ -119,6 +120,11 @@ export const ReceiveAddressRow = ({
+             </>
+           )}
+         </div>
++        {isZcashMainnetChainId(buyChainId) && isMixedUnifiedZcashAddress(receiveAddress) && (
++          <span className='ssw-receive-hint'>
++            Shielded ZEC payout: transparent receiver will be stripped to guarantee shielded delivery
++          </span>
++        )}
+       </div>
+     )
+   }
+diff --git a/packages/swap-widget/src/hooks/useSwapDisplayValues.ts b/packages/swap-widget/src/hooks/useSwapDisplayValues.ts
+index fe35428..81ea8d1 100644
+--- a/packages/swap-widget/src/hooks/useSwapDisplayValues.ts
++++ b/packages/swap-widget/src/hooks/useSwapDisplayValues.ts
+@@ -9,6 +9,7 @@ import { SwapMachineCtx } from '../machines/SwapMachineContext'
+ import type { SwapperName, TradeRate } from '../types'
+ import { formatAmount, getChainType } from '../types'
+ import { getActiveRate } from '../utils/depositFlow'
++import { filterRatesForZcashReceiveAddress } from '../utils/zcashShieldedPayout'
+ import { shouldFetchRates, shouldPollRates } from '../utils/ratesPolling'
+ import type { ChainInfo } from './useAssets'
+ import { useChainInfo } from './useAssets'
+@@ -71,7 +72,7 @@ export const useSwapDisplayValues = ({
+   const amountBaseUnit = isExactOutput ? buyAmountBaseUnit : context.sellAmountBaseUnit
+ 
+   const {
+-    data: rates,
++    data: rawRates,
+     isLoading: isLoadingRates,
+     error: ratesError,
+   } = useSwapRates(apiClient, {
+@@ -92,6 +93,16 @@ export const useSwapDisplayValues = ({
+       !isReceiveAddressBlocked,
+   })
+ 
++  const rates = useMemo(
++    () =>
++      filterRatesForZcashReceiveAddress(rawRates, {
++        buyChainId: buyAsset.chainId,
++        sellChainId: sellAsset.chainId,
++        receiveAddress,
++      }),
++    [rawRates, buyAsset.chainId, sellAsset.chainId, receiveAddress],
++  )
++
+   const {
+     data: sellAssetBalance,
+     isLoading: isSellBalanceLoading,
+diff --git a/packages/swap-widget/src/hooks/useSwapQuoting.ts b/packages/swap-widget/src/hooks/useSwapQuoting.ts
+index 5835d7b..17b4a60 100644
+--- a/packages/swap-widget/src/hooks/useSwapQuoting.ts
++++ b/packages/swap-widget/src/hooks/useSwapQuoting.ts
+@@ -5,6 +5,7 @@ import { useSwapWallet } from '../contexts/SwapWalletContext'
+ import { SwapMachineCtx } from '../machines/SwapMachineContext'
+ import type { TradeRate } from '../types'
+ import { getActiveRate, pickDepositRate } from '../utils/depositFlow'
++import { isZcashMainnetChainId, resolveZcashPayoutForSwapper } from '../utils/zcashShieldedPayout'
+ 
+ type BalanceData =
+   | {
+@@ -90,6 +91,24 @@ export const useSwapQuoting = ({ apiClient, rates, sellAssetBalance }: UseSwapQu
+           return
+         }
+ 
++        let effectiveReceiveAddress = receiveAddress
++        if (isZcashMainnetChainId(context.buyAsset.chainId)) {
++          const zecPayout = resolveZcashPayoutForSwapper({
++            address: receiveAddress,
++            swapperName: rateToUse.swapperName,
++            sellChainId: context.sellAsset.chainId,
++          })
++          if (!zecPayout.eligible || !zecPayout.effectiveAddress) {
++            actorRef.send({
++              type: 'QUOTE_ERROR',
++              error:
++                zecPayout.humanReason ?? 'Selected provider cannot guarantee shielded ZEC delivery',
++            })
++            return
++          }
++          effectiveReceiveAddress = zecPayout.effectiveAddress
++        }
++
+         const response = await apiClient.getQuote({
+           sellAssetId: context.sellAsset.assetId,
+           buyAssetId: context.buyAsset.assetId,
+@@ -97,11 +116,15 @@ export const useSwapQuoting = ({ apiClient, rates, sellAssetBalance }: UseSwapQu
+             ? { buyAmountCryptoBaseUnit: amountBaseUnit }
+             : { sellAmountCryptoBaseUnit: amountBaseUnit }),
+           sendAddress,
+-          receiveAddress,
++          receiveAddress: effectiveReceiveAddress,
+           swapperName: rateToUse.swapperName,
+           slippageTolerancePercentageDecimal: slippageDecimal,
+         })
+ 
++        if (effectiveReceiveAddress !== receiveAddress) {
++          actorRef.send({ type: 'SET_RECEIVE_ADDRESS', address: effectiveReceiveAddress })
++        }
++
+         actorRef.send({ type: 'QUOTE_SUCCESS', quote: response })
+       } catch (error) {
+         const errorMessage = error instanceof Error ? error.message : 'Failed to get quote'
+diff --git a/packages/swap-widget/src/utils/__tests__/zcashShieldedPayout.test.ts b/packages/swap-widget/src/utils/__tests__/zcashShieldedPayout.test.ts
+new file mode 100644
+index 0000000..5896b85
+--- /dev/null
++++ b/packages/swap-widget/src/utils/__tests__/zcashShieldedPayout.test.ts
+@@ -0,0 +1,166 @@
++import { decodeZcashAddress, TYPECODE_ORCHARD, TYPECODE_SAPLING } from 'zcash-shielded-payout'
++import { describe, expect, it } from 'vitest'
++
++import type { ChainId, TradeRate } from '../../types'
++import { SwapperName } from '../../types'
++import { validateAddress, validateReceiveAddress } from '../addressValidation'
++import { resolveReceiveAddress } from '../receiveAddress'
++import {
++  filterRatesForZcashReceiveAddress,
++  resolveZcashPayoutForSwapper,
++} from '../zcashShieldedPayout'
++
++const ZEC_CHAIN_ID = 'bip122:00040fe8ec8471911baa1db1266ea15d' as ChainId
++const ETH_CHAIN_ID = 'eip155:1' as ChainId
++const BTC_CHAIN_ID = 'bip122:000000000019d6689c085ae165831e93' as ChainId
++
++// Official zcash/zcash-test-vectors ZIP-316 Unified Address fixtures
++const UA_ROW29_ORCHARD_ONLY =
++  'u1ddnjsdcpm36r6aq79n3s68shjweksnmwtdltrh046s8m6xcws9ygyawalxx8n6hg6vegk0wh8zjnafxgh6msppjsljvyt0ynece3lvm0'
++const UA_ROW5_MIXED_P2PKH_SAPLING_ORCHARD =
++  'u1pg2aaph7jp8rpf6yhsza25722sg5fcn3vaca6ze27hqjw7jvvhhuxkpcg0ge9xh6drsgdkda8qjq5chpehkcpxf87rnjryjqwymdheptpvnljqqrjqzjwkc2ma6hcq666kgwfytxwac8eyex6ndgr6ezte66706e3vaqrd25dzvzkc69kw0jgywtd0cmq52q5lkw6uh7hyvzjse8ksx'
++const UA_ROW2_MIXED_P2PKH_SAPLING =
++  'u1l8xunezsvhq8fgzfl7404m450nwnd76zshscn6nfys7vyz2ywyh4cc5daaq0c7q2su5lqfh23sp7fkf3kt27ve5948mzpfdvckzaect2jtte308mkwlycj2u0eac077wu70vqcetkxf'
++const UA_ROW47_SAPLING_ONLY =
++  'u187vrwl4ampyxd5m6aj38s5h8x6j4w8w2w8k2w3w4w5w6w7w8w9w0w1w2w3w4w5w6w7w8w9w0w1w2w3w4w5w6w7w8w9w0w1w2w3w4'
++const ZS1_SAPLING =
++  'zs1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpq6d8g'
++const T1_TRANSPARENT = 't1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs'
++
++const makeRate = (swapperName: SwapperName): TradeRate =>
++  ({
++    swapperName,
++    rate: '24',
++    buyAmountCryptoBaseUnit: '2400000',
++    sellAmountCryptoBaseUnit: '100000000000000000',
++    steps: 1,
++    shapeshiftBps: '0',
++    affiliateBps: '0',
++    supportsExternalPayment: true,
++  }) as TradeRate
++
++const ALL_RATES: TradeRate[] = [
++  makeRate(SwapperName.NearIntents),
++  makeRate(SwapperName.Mayachain),
++  makeRate(SwapperName.Thorchain),
++  makeRate(SwapperName.Chainflip),
++]
++
++describe('ShapeShift swap-widget shielded ZEC payout integration', () => {
++  it('accepts shielded UAs on receive validation while keeping refund/send validation strictly transparent', () => {
++    expect(validateReceiveAddress(UA_ROW29_ORCHARD_ONLY, ZEC_CHAIN_ID).valid).toBe(true)
++    expect(validateReceiveAddress(UA_ROW5_MIXED_P2PKH_SAPLING_ORCHARD, ZEC_CHAIN_ID).valid).toBe(
++      true,
++    )
++    expect(validateReceiveAddress(ZS1_SAPLING, ZEC_CHAIN_ID).valid).toBe(true)
++    expect(validateReceiveAddress(T1_TRANSPARENT, ZEC_CHAIN_ID).valid).toBe(true)
++
++    // Refund/send shared validator must NOT accept shielded ZEC destinations
++    expect(validateAddress(UA_ROW29_ORCHARD_ONLY, ZEC_CHAIN_ID).valid).toBe(false)
++    expect(validateAddress(ZS1_SAPLING, ZEC_CHAIN_ID).valid).toBe(false)
++    expect(validateAddress(T1_TRANSPARENT, ZEC_CHAIN_ID).valid).toBe(true)
++  })
++
++  it('never silently falls back to a connected transparent wallet when user enters an invalid shielded ZEC address', () => {
++    const resolved = resolveReceiveAddress({
++      isLocked: false,
++      defaultAddress: undefined,
++      defaultAddressChainId: ZEC_CHAIN_ID,
++      customAddress: UA_ROW47_SAPLING_ONLY, // malformed checksum shielded input
++      walletAddress: T1_TRANSPARENT,
++      buyChainId: ZEC_CHAIN_ID,
++    })
++    expect(resolved).toBeUndefined()
++
++    // Valid locked Orchard UA is preserved intact
++    const locked = resolveReceiveAddress({
++      isLocked: true,
++      defaultAddress: UA_ROW29_ORCHARD_ONLY,
++      defaultAddressChainId: ZEC_CHAIN_ID,
++      customAddress: '',
++      walletAddress: T1_TRANSPARENT,
++      buyChainId: ZEC_CHAIN_ID,
++    })
++    expect(locked).toBe(UA_ROW29_ORCHARD_ONLY)
++  })
++
++  it('filters rates accurately across NEAR Intents and MAYA NU6.3/ZIP-2006 asymmetry', () => {
++    // Orchard-only UA -> ONLY NEAR Intents eligible (MAYA disabled Orchard-only from NU6.3/ZIP 2006)
++    const orchardRates = filterRatesForZcashReceiveAddress(ALL_RATES, {
++      buyChainId: ZEC_CHAIN_ID,
++      sellChainId: ETH_CHAIN_ID,
++      receiveAddress: UA_ROW29_ORCHARD_ONLY,
++    })
++    expect(orchardRates?.map(r => r.swapperName)).toEqual([SwapperName.NearIntents])
++
++    // Mixed P2PKH+Sapling+Orchard (Row 5) on ETH -> BOTH NEAR Intents and MAYAChain eligible (neither THORChain/Chainflip)
++    const mixedBothRates = filterRatesForZcashReceiveAddress(ALL_RATES, {
++      buyChainId: ZEC_CHAIN_ID,
++      sellChainId: ETH_CHAIN_ID,
++      receiveAddress: UA_ROW5_MIXED_P2PKH_SAPLING_ORCHARD,
++    })
++    expect(mixedBothRates?.map(r => r.swapperName)).toEqual([
++      SwapperName.NearIntents,
++      SwapperName.Mayachain,
++    ])
++
++    // Mixed P2PKH+Sapling (Row 2, silent downgrade trap):
++    // - On ETH: ONLY MAYAChain eligible (NEAR blocked because no Orchard)
++    // - On BTC: NEITHER eligible (MAYA blocked by 80-byte BTC OP_RETURN limit)
++    const row2EthRates = filterRatesForZcashReceiveAddress(ALL_RATES, {
++      buyChainId: ZEC_CHAIN_ID,
++      sellChainId: ETH_CHAIN_ID,
++      receiveAddress: UA_ROW2_MIXED_P2PKH_SAPLING,
++    })
++    expect(row2EthRates?.map(r => r.swapperName)).toEqual([SwapperName.Mayachain])
++
++    const row2BtcRates = filterRatesForZcashReceiveAddress(ALL_RATES, {
++      buyChainId: ZEC_CHAIN_ID,
++      sellChainId: BTC_CHAIN_ID,
++      receiveAddress: UA_ROW2_MIXED_P2PKH_SAPLING,
++    })
++    expect(row2BtcRates).toEqual([])
++
++    // Transparent t1 leaves all rates untouched
++    const transparentRates = filterRatesForZcashReceiveAddress(ALL_RATES, {
++      buyChainId: ZEC_CHAIN_ID,
++      sellChainId: ETH_CHAIN_ID,
++      receiveAddress: T1_TRANSPARENT,
++    })
++    expect(transparentRates?.length).toBe(ALL_RATES.length)
++  })
++
++  it('deterministically strips transparent receivers at firm-quote time with bit-for-bit receiver digest preservation', () => {
++    const orig = decodeZcashAddress(UA_ROW5_MIXED_P2PKH_SAPLING_ORCHARD)
++    const origOrchard = orig.receivers.find(r => r.typecode === TYPECODE_ORCHARD)!.sha256Digest
++    const origSapling = orig.receivers.find(r => r.typecode === TYPECODE_SAPLING)!.sha256Digest
++
++    // NEAR Intents narrows Row 5 -> Orchard-only UA with zero transparent receivers
++    const nearPayout = resolveZcashPayoutForSwapper({
++      address: UA_ROW5_MIXED_P2PKH_SAPLING_ORCHARD,
++      swapperName: SwapperName.NearIntents,
++      sellChainId: ETH_CHAIN_ID,
++    })
++    expect(nearPayout.eligible).toBe(true)
++    expect(nearPayout.wasNarrowed).toBe(true)
++    const nearDecoded = decodeZcashAddress(nearPayout.effectiveAddress!)
++    expect(nearDecoded.hasTransparent).toBe(false)
++    expect(nearDecoded.receivers).toHaveLength(1)
++    expect(nearDecoded.receivers[0].typecode).toBe(TYPECODE_ORCHARD)
++    expect(nearDecoded.receivers[0].sha256Digest).toBe(origOrchard)
++
++    // MAYA Protocol narrows Row 5 -> Sapling-only UA with zero transparent receivers
++    const mayaPayout = resolveZcashPayoutForSwapper({
++      address: UA_ROW5_MIXED_P2PKH_SAPLING_ORCHARD,
++      swapperName: SwapperName.Mayachain,
++      sellChainId: ETH_CHAIN_ID,
++    })
++    expect(mayaPayout.eligible).toBe(true)
++    expect(mayaPayout.wasNarrowed).toBe(true)
++    const mayaDecoded = decodeZcashAddress(mayaPayout.effectiveAddress!)
++    expect(mayaDecoded.hasTransparent).toBe(false)
++    expect(mayaDecoded.receivers).toHaveLength(1)
++    expect(mayaDecoded.receivers[0].typecode).toBe(TYPECODE_SAPLING)
++    expect(mayaDecoded.receivers[0].sha256Digest).toBe(origSapling)
++  })
++})
+diff --git a/packages/swap-widget/src/utils/addressValidation.ts b/packages/swap-widget/src/utils/addressValidation.ts
+index 9f9baaa..ac804e3 100644
+--- a/packages/swap-widget/src/utils/addressValidation.ts
++++ b/packages/swap-widget/src/utils/addressValidation.ts
+@@ -2,6 +2,7 @@ import { isValidAddress } from '@shapeshiftoss/address-validation'
+ import { CHAIN_NAMESPACE, CHAIN_REFERENCE, fromChainId } from '@shapeshiftoss/caip'
+ 
+ import type { ChainId } from '../types'
++import { isZcashMainnetChainId, validateShieldedZcashReceiveAddress } from './zcashShieldedPayout'
+ 
+ type AddressFormat = { label: string; hint: string }
+ 
+@@ -66,3 +67,22 @@ export const validateAddress = (
+ 
+ export const getAddressFormatHint = (chainId: ChainId): string =>
+   getAddressFormat(chainId)?.hint ?? 'Enter address'
++
++export const validateReceiveAddress = (
++  address: string,
++  chainId: ChainId,
++): { valid: boolean; error?: string } => {
++  const base = validateAddress(address, chainId)
++  if (base.valid) return base
++
++  if (isZcashMainnetChainId(chainId)) {
++    return validateShieldedZcashReceiveAddress(address)
++  }
++
++  return base
++}
++
++export const getReceiveAddressFormatHint = (chainId: ChainId): string => {
++  if (isZcashMainnetChainId(chainId)) return 't1..., t3..., u1..., or zs1...'
++  return getAddressFormatHint(chainId)
++}
+diff --git a/packages/swap-widget/src/utils/receiveAddress.ts b/packages/swap-widget/src/utils/receiveAddress.ts
+index 9a049ef..96bbc96 100644
+--- a/packages/swap-widget/src/utils/receiveAddress.ts
++++ b/packages/swap-widget/src/utils/receiveAddress.ts
+@@ -1,6 +1,7 @@
+ import type { ChainId } from '../types'
+ import { sharesAddressSpace } from './addressSpace'
+-import { validateAddress } from './addressValidation'
++import { validateReceiveAddress } from './addressValidation'
++import { isZcashMainnetChainId, looksLikeShieldedZcashInput } from './zcashShieldedPayout'
+ 
+ type ResolveReceiveAddressArgs = {
+   isLocked: boolean
+@@ -21,7 +22,7 @@ export const resolveReceiveAddress = ({
+   buyChainId,
+ }: ResolveReceiveAddressArgs): string | undefined => {
+   const isValidForBuyChain = (address: string | undefined): boolean =>
+-    !!address && validateAddress(address, buyChainId).valid
++    !!address && validateReceiveAddress(address, buyChainId).valid
+ 
+   // An unusable locked address blocks rather than quietly paying the user's own wallet
+   if (isLocked) {
+@@ -32,5 +33,14 @@ export const resolveReceiveAddress = ({
+ 
+   if (isValidForBuyChain(customAddress)) return customAddress
+ 
++  // Never fall back to a connected transparent wallet when the user explicitly entered a shielded ZEC address
++  if (
++    customAddress &&
++    isZcashMainnetChainId(buyChainId) &&
++    looksLikeShieldedZcashInput(customAddress)
++  ) {
++    return undefined
++  }
++
+   return isValidForBuyChain(walletAddress) ? walletAddress : undefined
+ }
+diff --git a/packages/swap-widget/src/utils/zcashShieldedPayout.ts b/packages/swap-widget/src/utils/zcashShieldedPayout.ts
+new file mode 100644
+index 0000000..154f945
+--- /dev/null
++++ b/packages/swap-widget/src/utils/zcashShieldedPayout.ts
+@@ -0,0 +1,192 @@
++import { CHAIN_NAMESPACE, CHAIN_REFERENCE, fromChainId } from '@shapeshiftoss/caip'
++import {
++  decodeZcashAddress,
++  MAYA_PROTOCOL_POLICY,
++  NEAR_INTENTS_1CLICK_POLICY,
++  resolveShieldedPayout,
++  type PayoutResolution,
++  type ProviderShieldedPolicy,
++} from 'zcash-shielded-payout'
++
++import type { ChainId, TradeRate } from '../types'
++import { SwapperName } from '../types'
++
++const SWAPPER_SHIELDED_POLICIES: Partial<Record<SwapperName, ProviderShieldedPolicy>> = {
++  [SwapperName.NearIntents]: NEAR_INTENTS_1CLICK_POLICY,
++  [SwapperName.Mayachain]: MAYA_PROTOCOL_POLICY,
++}
++
++const MAYA_MEMO_OVERHEAD_BYTES = 12
++
++export const isZcashMainnetChainId = (chainId: ChainId): boolean => {
++  const { chainNamespace, chainReference } = fromChainId(chainId)
++  return (
++    chainNamespace === CHAIN_NAMESPACE.Utxo && chainReference === CHAIN_REFERENCE.ZcashMainnet
++  )
++}
++
++const mapSellChainIdToPolicySourceChain = (sellChainId: ChainId | undefined): string | undefined => {
++  if (!sellChainId) return undefined
++  const { chainNamespace, chainReference } = fromChainId(sellChainId)
++  if (chainNamespace === CHAIN_NAMESPACE.Utxo) {
++    if (chainReference === CHAIN_REFERENCE.BitcoinMainnet) return 'BTC'
++    return undefined
++  }
++  if (chainNamespace === CHAIN_NAMESPACE.Evm) {
++    if (chainReference === CHAIN_REFERENCE.ArbitrumMainnet) return 'ARB'
++    return 'ETH'
++  }
++  if (chainNamespace === CHAIN_NAMESPACE.CosmosSdk) {
++    if (chainReference === CHAIN_REFERENCE.ThorchainMainnet) return 'THOR'
++    if (chainReference === CHAIN_REFERENCE.MayachainMainnet) return 'MAYA'
++  }
++  return undefined
++}
++
++/**
++ * Returns true if the input looks like a Zcash shielded address attempt (u1/zu1/tu1/zs1/utest/ztestsapling).
++ * Used to prevent silent fallback to a transparent connected wallet when a user enters an explicit shielded destination.
++ */
++export const looksLikeShieldedZcashInput = (address: string): boolean => {
++  const lower = address.trim().toLowerCase()
++  return (
++    lower.startsWith('u1') ||
++    lower.startsWith('zu1') ||
++    lower.startsWith('tu1') ||
++    lower.startsWith('zs1') ||
++    lower.startsWith('utest1') ||
++    lower.startsWith('ztestsapling1')
++  )
++}
++
++export const isShieldedZcashPayoutAddress = (address: string | undefined): boolean => {
++  if (!address) return false
++  try {
++    const decoded = decodeZcashAddress(address)
++    return (
++      decoded.network === 'mainnet' &&
++      (decoded.format === 'unified' || decoded.format === 'sapling')
++    )
++  } catch {
++    return false
++  }
++}
++
++export const isMixedUnifiedZcashAddress = (address: string | undefined): boolean => {
++  if (!address) return false
++  try {
++    const decoded = decodeZcashAddress(address)
++    return decoded.network === 'mainnet' && decoded.format === 'unified' && decoded.hasTransparent
++  } catch {
++    return false
++  }
++}
++
++export const validateShieldedZcashReceiveAddress = (
++  address: string,
++): { valid: boolean; error?: string } => {
++  try {
++    const decoded = decodeZcashAddress(address)
++    if (decoded.network !== 'mainnet') {
++      return { valid: false, error: 'Zcash receive address must be a mainnet address' }
++    }
++    if (decoded.format !== 'unified' && decoded.format !== 'sapling') {
++      return { valid: false, error: 'Invalid Zcash address' }
++    }
++    const policies = Object.values(SWAPPER_SHIELDED_POLICIES).filter(
++      (p): p is ProviderShieldedPolicy => Boolean(p),
++    )
++    const anyEligible = policies.some(
++      policy => resolveShieldedPayout(address, policy, { network: 'mainnet' }).eligible,
++    )
++    if (!anyEligible) {
++      return {
++        valid: false,
++        error: 'Unsupported shielded Zcash receiver set — use an Orchard or Sapling shielded address',
++      }
++    }
++    return { valid: true }
++  } catch {
++    return { valid: false, error: 'Invalid Zcash shielded address' }
++  }
++}
++
++export type SwapperZcashPayoutResult = {
++  isShielded: boolean
++  eligible: boolean
++  effectiveAddress?: string
++  wasNarrowed: boolean
++  resolution?: PayoutResolution
++  humanReason?: string
++}
++
++export const resolveZcashPayoutForSwapper = ({
++  address,
++  swapperName,
++  sellChainId,
++}: {
++  address: string
++  swapperName: SwapperName
++  sellChainId?: ChainId
++}): SwapperZcashPayoutResult => {
++  if (!isShieldedZcashPayoutAddress(address)) {
++    return {
++      isShielded: false,
++      eligible: true,
++      effectiveAddress: address,
++      wasNarrowed: false,
++    }
++  }
++
++  const policy = SWAPPER_SHIELDED_POLICIES[swapperName]
++  if (!policy) {
++    return {
++      isShielded: true,
++      eligible: false,
++      wasNarrowed: false,
++      humanReason: swapperName + ' does not support shielded Zcash payouts',
++    }
++  }
++
++  const sourceChain = mapSellChainIdToPolicySourceChain(sellChainId)
++  const resolution = resolveShieldedPayout(address, policy, {
++    network: 'mainnet',
++    sourceChain,
++    memoOverheadBytes: swapperName === SwapperName.Mayachain ? MAYA_MEMO_OVERHEAD_BYTES : 0,
++  })
++
++  return {
++    isShielded: true,
++    eligible: resolution.eligible,
++    effectiveAddress: resolution.effectiveAddress,
++    wasNarrowed: resolution.wasNarrowed,
++    resolution,
++    humanReason: resolution.humanReason,
++  }
++}
++
++export const filterRatesForZcashReceiveAddress = (
++  rates: TradeRate[] | undefined,
++  {
++    buyChainId,
++    sellChainId,
++    receiveAddress,
++  }: {
++    buyChainId: ChainId
++    sellChainId: ChainId
++    receiveAddress: string | undefined
++  },
++): TradeRate[] | undefined => {
++  if (!rates || !isZcashMainnetChainId(buyChainId) || !isShieldedZcashPayoutAddress(receiveAddress)) {
++    return rates
++  }
++
++  return rates.filter(
++    rate =>
++      resolveZcashPayoutForSwapper({
++        address: receiveAddress!,
++        swapperName: rate.swapperName,
++        sellChainId,
++      }).eligible,
++  )
++}

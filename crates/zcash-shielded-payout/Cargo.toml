@@ -1,0 +1,15 @@
+[package]
+name = "zcash-shielded-payout"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "ZIP-316/326 shielded ZEC payout validation, deterministic transparent-receiver stripping, and data-driven provider policies."
+
+[dependencies]
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+zcash_address = "0.14"
+zcash_protocol = "0.11"
